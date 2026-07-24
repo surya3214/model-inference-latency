@@ -95,7 +95,12 @@ def load_model(name: str, precision: str, device: str) -> SentenceTransformer:
     model_kwargs = None
     if precision != "fp32":
         model_kwargs = {"torch_dtype": dtype_map[precision]}
-    return SentenceTransformer(name, device=device, model_kwargs=model_kwargs)
+    return SentenceTransformer(
+        name,
+        device=device,
+        model_kwargs=model_kwargs,
+        trust_remote_code=True,
+    )
 
 
 def parse_args() -> argparse.Namespace:
