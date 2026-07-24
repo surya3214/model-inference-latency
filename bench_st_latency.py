@@ -5,11 +5,15 @@ Designed for apples-to-apples comparison across architectures on GPU
 (e.g. H100). Controls sequence length via each model's tokenizer,
 synchronizes CUDA around timed calls, and reports p50/p95/p99 plus
 throughput and a VRAM breakdown (weights vs activations vs reserved).
+
+CUDA memory is isolated between models and between (seq_len, batch_size)
+cells so earlier runs cannot inflate later VRAM stats.
 """
 
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import time
 from dataclasses import asdict, dataclass
@@ -25,9 +29,10 @@ class VramStats:
 
     weights_mb: float
     allocated_after_load_mb: float
+    reserved_after_load_mb: float
+    baseline_before_timed_mb: float
     peak_allocated_mb: float
     activation_est_mb: float
-    reserved_after_load_mb: float
     peak_reserved_mb: float
 
 
@@ -45,8 +50,9 @@ class Result:
     peak_vram_mb: float
     weights_mb: float
     allocated_after_load_mb: float
-    activation_est_mb: float
     reserved_after_load_mb: float
+    baseline_before_timed_mb: float
+    activation_est_mb: float
     peak_reserved_mb: float
 
 
@@ -72,6 +78,16 @@ def sync() -> None:
         torch.cuda.synchronize()
 
 
+def clear_cuda_memory() -> None:
+    """Drop unreferenced tensors and return cached blocks to the driver."""
+    gc.collect()
+    if torch.cuda.is_available():
+        sync()
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+        sync()
+
+
 def module_tensor_bytes(module: torch.nn.Module) -> int:
     """Sum bytes of parameters and buffers currently on CUDA."""
     total = 0
@@ -88,7 +104,6 @@ def measure_weights_mb(model: SentenceTransformer) -> float:
     """Parameter + buffer footprint on GPU (model base weights)."""
     if not torch.cuda.is_available():
         return 0.0
-    # SentenceTransformer is an nn.Module; also cover nested .model if present.
     return module_tensor_bytes(model) / (1024**2)
 
 
@@ -113,12 +128,24 @@ def bench_one(
     allocated_after_load_mb: float,
     reserved_after_load_mb: float,
 ) -> tuple[np.ndarray, VramStats]:
+    # Isolate allocator state from previous (L, B) cells so reserved/peak
+    # are not polluted by larger earlier batches.
+    if torch.cuda.is_available():
+        sync()
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+        sync()
+
     for _ in range(warmup):
         model.encode(texts, batch_size=batch_size, show_progress_bar=False)
     sync()
 
+    # Activations from warmup should be freed; snapshot the true baseline
+    # for this cell before timed runs (not the stale load-time value).
+    baseline_before_timed_mb, _ = cuda_mem_mb()
     if torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats()
+        sync()
 
     times_ms: list[float] = []
     for _ in range(runs):
@@ -138,9 +165,10 @@ def bench_one(
     vram = VramStats(
         weights_mb=float(weights_mb),
         allocated_after_load_mb=float(allocated_after_load_mb),
-        peak_allocated_mb=float(peak_allocated),
-        activation_est_mb=float(max(0.0, peak_allocated - allocated_after_load_mb)),
         reserved_after_load_mb=float(reserved_after_load_mb),
+        baseline_before_timed_mb=float(baseline_before_timed_mb),
+        peak_allocated_mb=float(peak_allocated),
+        activation_est_mb=float(max(0.0, peak_allocated - baseline_before_timed_mb)),
         peak_reserved_mb=float(peak_reserved),
     )
     return np.asarray(times_ms, dtype=np.float64), vram
@@ -209,6 +237,9 @@ def main() -> None:
     results: list[Result] = []
 
     for model_name in args.models:
+        # Ensure previous model / cell allocator state cannot leak into this load.
+        clear_cuda_memory()
+
         print(f"\n=== Loading {model_name} ({args.precision} on {args.device}) ===")
         model = load_model(model_name, args.precision, args.device)
         sync()
@@ -253,8 +284,9 @@ def main() -> None:
                     peak_vram_mb=vram.peak_allocated_mb,
                     weights_mb=vram.weights_mb,
                     allocated_after_load_mb=vram.allocated_after_load_mb,
-                    activation_est_mb=vram.activation_est_mb,
                     reserved_after_load_mb=vram.reserved_after_load_mb,
+                    baseline_before_timed_mb=vram.baseline_before_timed_mb,
+                    activation_est_mb=vram.activation_est_mb,
                     peak_reserved_mb=vram.peak_reserved_mb,
                 )
                 results.append(result)
@@ -270,9 +302,10 @@ def main() -> None:
                     f"reserved={result.peak_reserved_mb:.0f})"
                 )
 
+        # Drop all references so GC can free CUDA tensors before the next model.
         del model
-        if args.device.startswith("cuda"):
-            torch.cuda.empty_cache()
+        del tok
+        clear_cuda_memory()
 
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump([asdict(r) for r in results], f, indent=2)
