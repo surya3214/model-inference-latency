@@ -4,7 +4,7 @@
 Designed for apples-to-apples comparison across architectures on GPU
 (e.g. H100). Controls sequence length via each model's tokenizer,
 synchronizes CUDA around timed calls, and reports p50/p95/p99 plus
-throughput and peak VRAM.
+throughput and a VRAM breakdown (weights vs activations vs reserved).
 """
 
 from __future__ import annotations
@@ -20,6 +20,18 @@ from sentence_transformers import SentenceTransformer
 
 
 @dataclass
+class VramStats:
+    """CUDA memory snapshot for one encode cell (MB)."""
+
+    weights_mb: float
+    allocated_after_load_mb: float
+    peak_allocated_mb: float
+    activation_est_mb: float
+    reserved_after_load_mb: float
+    peak_reserved_mb: float
+
+
+@dataclass
 class Result:
     model: str
     precision: str
@@ -31,6 +43,11 @@ class Result:
     mean_ms: float
     texts_per_sec: float
     peak_vram_mb: float
+    weights_mb: float
+    allocated_after_load_mb: float
+    activation_est_mb: float
+    reserved_after_load_mb: float
+    peak_reserved_mb: float
 
 
 def make_texts(n: int, seq_len: int, tokenizer) -> list[str]:
@@ -55,6 +72,36 @@ def sync() -> None:
         torch.cuda.synchronize()
 
 
+def module_tensor_bytes(module: torch.nn.Module) -> int:
+    """Sum bytes of parameters and buffers currently on CUDA."""
+    total = 0
+    for tensor in module.parameters():
+        if tensor.is_cuda:
+            total += tensor.numel() * tensor.element_size()
+    for tensor in module.buffers():
+        if tensor.is_cuda:
+            total += tensor.numel() * tensor.element_size()
+    return total
+
+
+def measure_weights_mb(model: SentenceTransformer) -> float:
+    """Parameter + buffer footprint on GPU (model base weights)."""
+    if not torch.cuda.is_available():
+        return 0.0
+    # SentenceTransformer is an nn.Module; also cover nested .model if present.
+    return module_tensor_bytes(model) / (1024**2)
+
+
+def cuda_mem_mb() -> tuple[float, float]:
+    """Return (allocated_mb, reserved_mb)."""
+    if not torch.cuda.is_available():
+        return 0.0, 0.0
+    return (
+        torch.cuda.memory_allocated() / (1024**2),
+        torch.cuda.memory_reserved() / (1024**2),
+    )
+
+
 @torch.inference_mode()
 def bench_one(
     model: SentenceTransformer,
@@ -62,7 +109,10 @@ def bench_one(
     batch_size: int,
     warmup: int,
     runs: int,
-) -> tuple[np.ndarray, float]:
+    weights_mb: float,
+    allocated_after_load_mb: float,
+    reserved_after_load_mb: float,
+) -> tuple[np.ndarray, VramStats]:
     for _ in range(warmup):
         model.encode(texts, batch_size=batch_size, show_progress_bar=False)
     sync()
@@ -78,12 +128,22 @@ def bench_one(
         sync()
         times_ms.append((time.perf_counter() - t0) * 1000.0)
 
-    peak = (
-        torch.cuda.max_memory_allocated() / (1024**2)
-        if torch.cuda.is_available()
-        else 0.0
+    if torch.cuda.is_available():
+        peak_allocated = torch.cuda.max_memory_allocated() / (1024**2)
+        peak_reserved = torch.cuda.max_memory_reserved() / (1024**2)
+    else:
+        peak_allocated = 0.0
+        peak_reserved = 0.0
+
+    vram = VramStats(
+        weights_mb=float(weights_mb),
+        allocated_after_load_mb=float(allocated_after_load_mb),
+        peak_allocated_mb=float(peak_allocated),
+        activation_est_mb=float(max(0.0, peak_allocated - allocated_after_load_mb)),
+        reserved_after_load_mb=float(reserved_after_load_mb),
+        peak_reserved_mb=float(peak_reserved),
     )
-    return np.asarray(times_ms, dtype=np.float64), float(peak)
+    return np.asarray(times_ms, dtype=np.float64), vram
 
 
 def load_model(name: str, precision: str, device: str) -> SentenceTransformer:
@@ -151,6 +211,16 @@ def main() -> None:
     for model_name in args.models:
         print(f"\n=== Loading {model_name} ({args.precision} on {args.device}) ===")
         model = load_model(model_name, args.precision, args.device)
+        sync()
+
+        weights_mb = measure_weights_mb(model)
+        allocated_after_load_mb, reserved_after_load_mb = cuda_mem_mb()
+        print(
+            f"VRAM after load | weights={weights_mb:.0f}MB "
+            f"allocated={allocated_after_load_mb:.0f}MB "
+            f"reserved={reserved_after_load_mb:.0f}MB"
+        )
+
         tok = model.tokenizer
         model_max = int(getattr(model, "max_seq_length", 0) or 0)
 
@@ -159,7 +229,16 @@ def main() -> None:
 
             for bs in args.batch_sizes:
                 texts = make_texts(bs, max_len, tok)
-                ms, peak = bench_one(model, texts, bs, args.warmup, args.runs)
+                ms, vram = bench_one(
+                    model,
+                    texts,
+                    bs,
+                    args.warmup,
+                    args.runs,
+                    weights_mb=weights_mb,
+                    allocated_after_load_mb=allocated_after_load_mb,
+                    reserved_after_load_mb=reserved_after_load_mb,
+                )
                 mean_s = float(ms.mean()) / 1000.0
                 result = Result(
                     model=model_name,
@@ -171,7 +250,12 @@ def main() -> None:
                     p99_ms=float(np.percentile(ms, 99)),
                     mean_ms=float(ms.mean()),
                     texts_per_sec=float(bs / mean_s) if mean_s > 0 else 0.0,
-                    peak_vram_mb=peak,
+                    peak_vram_mb=vram.peak_allocated_mb,
+                    weights_mb=vram.weights_mb,
+                    allocated_after_load_mb=vram.allocated_after_load_mb,
+                    activation_est_mb=vram.activation_est_mb,
+                    reserved_after_load_mb=vram.reserved_after_load_mb,
+                    peak_reserved_mb=vram.peak_reserved_mb,
                 )
                 results.append(result)
                 print(
@@ -180,7 +264,10 @@ def main() -> None:
                     f"p50={result.p50_ms:.2f}ms p95={result.p95_ms:.2f}ms "
                     f"p99={result.p99_ms:.2f}ms | "
                     f"{result.texts_per_sec:.0f} txt/s | "
-                    f"VRAM={result.peak_vram_mb:.0f}MB"
+                    f"peak={result.peak_vram_mb:.0f}MB "
+                    f"(weights={result.weights_mb:.0f} "
+                    f"act≈{result.activation_est_mb:.0f} "
+                    f"reserved={result.peak_reserved_mb:.0f})"
                 )
 
         del model
