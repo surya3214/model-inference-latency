@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+"""Fair Sentence Transformers encode latency/throughput benchmark.
+
+Designed for apples-to-apples comparison across architectures on GPU
+(e.g. H100). Controls sequence length via each model's tokenizer,
+synchronizes CUDA around timed calls, and reports p50/p95/p99 plus
+throughput and peak VRAM.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import time
+from dataclasses import asdict, dataclass
+
+import numpy as np
+import torch
+from sentence_transformers import SentenceTransformer
+
+
+@dataclass
+class Result:
+    model: str
+    precision: str
+    seq_len: int
+    batch_size: int
+    p50_ms: float
+    p95_ms: float
+    p99_ms: float
+    mean_ms: float
+    texts_per_sec: float
+    peak_vram_mb: float
+
+
+def make_texts(n: int, seq_len: int, tokenizer) -> list[str]:
+    """Build n strings that tokenize to roughly seq_len tokens each.
+
+    Using the model's own tokenizer keeps token counts comparable across
+    WordPiece vs BPE architectures ("same string" is not same compute).
+    """
+    raw = ["latency " * max(1, seq_len)] * n
+    encoded = tokenizer(
+        raw,
+        padding="max_length",
+        truncation=True,
+        max_length=seq_len,
+        return_tensors=None,
+    )
+    return tokenizer.batch_decode(encoded["input_ids"], skip_special_tokens=True)
+
+
+def sync() -> None:
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+
+
+@torch.inference_mode()
+def bench_one(
+    model: SentenceTransformer,
+    texts: list[str],
+    batch_size: int,
+    warmup: int,
+    runs: int,
+) -> tuple[np.ndarray, float]:
+    for _ in range(warmup):
+        model.encode(texts, batch_size=batch_size, show_progress_bar=False)
+    sync()
+
+    if torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()
+
+    times_ms: list[float] = []
+    for _ in range(runs):
+        sync()
+        t0 = time.perf_counter()
+        model.encode(texts, batch_size=batch_size, show_progress_bar=False)
+        sync()
+        times_ms.append((time.perf_counter() - t0) * 1000.0)
+
+    peak = (
+        torch.cuda.max_memory_allocated() / (1024**2)
+        if torch.cuda.is_available()
+        else 0.0
+    )
+    return np.asarray(times_ms, dtype=np.float64), float(peak)
+
+
+def load_model(name: str, precision: str, device: str) -> SentenceTransformer:
+    dtype_map = {
+        "fp32": torch.float32,
+        "fp16": torch.float16,
+        "bf16": torch.bfloat16,
+    }
+    model_kwargs = None
+    if precision != "fp32":
+        model_kwargs = {"torch_dtype": dtype_map[precision]}
+    return SentenceTransformer(name, device=device, model_kwargs=model_kwargs)
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        description="Fair ST encode latency/throughput benchmark (H100-friendly)."
+    )
+    p.add_argument("--models", nargs="+", required=True, help="Hub model ids or local paths")
+    p.add_argument(
+        "--precision",
+        default="bf16",
+        choices=["fp32", "fp16", "bf16"],
+        help="Weight dtype (bf16 recommended on H100)",
+    )
+    p.add_argument(
+        "--seq-lens",
+        nargs="+",
+        type=int,
+        default=[16, 64, 128, 256, 512],
+        help="Target token lengths (capped by each model's max_seq_length)",
+    )
+    p.add_argument(
+        "--batch-sizes",
+        nargs="+",
+        type=int,
+        default=[1, 8, 32, 128, 256],
+        help="Batch sizes; use 1 for online latency, larger for throughput",
+    )
+    p.add_argument("--warmup", type=int, default=30, help="Warmup encode calls per cell")
+    p.add_argument("--runs", type=int, default=200, help="Timed encode calls per cell")
+    p.add_argument(
+        "--device",
+        default="cuda" if torch.cuda.is_available() else "cpu",
+        help="Torch device (default: cuda if available)",
+    )
+    p.add_argument("--out", default="st_latency_results.json", help="JSON results path")
+    return p.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+
+    if args.device.startswith("cuda"):
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+
+    results: list[Result] = []
+
+    for model_name in args.models:
+        print(f"\n=== Loading {model_name} ({args.precision} on {args.device}) ===")
+        model = load_model(model_name, args.precision, args.device)
+        tok = model.tokenizer
+        model_max = int(getattr(model, "max_seq_length", 0) or 0)
+
+        for seq_len in args.seq_lens:
+            max_len = min(seq_len, model_max) if model_max > 0 else seq_len
+
+            for bs in args.batch_sizes:
+                texts = make_texts(bs, max_len, tok)
+                ms, peak = bench_one(model, texts, bs, args.warmup, args.runs)
+                mean_s = float(ms.mean()) / 1000.0
+                result = Result(
+                    model=model_name,
+                    precision=args.precision,
+                    seq_len=max_len,
+                    batch_size=bs,
+                    p50_ms=float(np.percentile(ms, 50)),
+                    p95_ms=float(np.percentile(ms, 95)),
+                    p99_ms=float(np.percentile(ms, 99)),
+                    mean_ms=float(ms.mean()),
+                    texts_per_sec=float(bs / mean_s) if mean_s > 0 else 0.0,
+                    peak_vram_mb=peak,
+                )
+                results.append(result)
+                print(
+                    f"{result.model} | {result.precision} | "
+                    f"L={result.seq_len} B={result.batch_size} | "
+                    f"p50={result.p50_ms:.2f}ms p95={result.p95_ms:.2f}ms "
+                    f"p99={result.p99_ms:.2f}ms | "
+                    f"{result.texts_per_sec:.0f} txt/s | "
+                    f"VRAM={result.peak_vram_mb:.0f}MB"
+                )
+
+        del model
+        if args.device.startswith("cuda"):
+            torch.cuda.empty_cache()
+
+    with open(args.out, "w", encoding="utf-8") as f:
+        json.dump([asdict(r) for r in results], f, indent=2)
+    print(f"\nWrote {len(results)} results to {args.out}")
+
+
+if __name__ == "__main__":
+    main()
